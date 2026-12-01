@@ -2788,11 +2788,70 @@ export function nextBackfillTargetForReadPosition(
   return undefined;
 }
 
+function isMidTimelineGap(room: StoredRoomEvents, gap: StoredTimelineGap): boolean {
+  if (!gap.limited || !gap.prevBatch) {
+    return false;
+  }
+  if (gap.pendingGapAtEnd) {
+    return Boolean(
+      room.hasOlderLocalChunks ||
+        room.timelineEvents.some((ev) => !localPlaceholderOf(ev)),
+    );
+  }
+  if (gap.gapBeforeEventId) {
+    const gapIdx = timelineIndexOf(room.timelineEvents, gap.gapBeforeEventId);
+    if (gapIdx !== -1) {
+      if (room.timelineEvents.slice(0, gapIdx).some((ev) => !localPlaceholderOf(ev))) {
+        return true;
+      }
+      return Boolean(
+        room.hasOlderLocalChunks &&
+          (room.reachedStart || gap.prevBatch !== room.backwardToken),
+      );
+    }
+    if (room.hasOlderLocalChunks) {
+      return Boolean(room.reachedStart || gap.prevBatch !== room.backwardToken);
+    }
+    return false;
+  }
+  return Boolean(
+    room.hasOlderLocalChunks &&
+      (room.reachedStart || gap.prevBatch !== room.backwardToken),
+  );
+}
+
+export function hasMidTimelineGap(room: StoredRoomEvents | undefined): boolean {
+  if (!room) {
+    return false;
+  }
+  return roomTimelineGaps(room).some((gap) => isMidTimelineGap(room, gap));
+}
+
+export function nextMidTimelineBackfillTarget(
+  room: StoredRoomEvents | undefined,
+): { fromToken: string; gapIndex: number } | undefined {
+  if (!room) {
+    return undefined;
+  }
+  const gaps = roomTimelineGaps(room);
+  for (let i = gaps.length - 1; i >= 0; i -= 1) {
+    const gap = gaps[i]!;
+    if (isMidTimelineGap(room, gap) && gap.prevBatch) {
+      return { fromToken: gap.prevBatch, gapIndex: i };
+    }
+  }
+  return undefined;
+}
+
 export function nextBackfillTargetForScrollUp(
   room: StoredRoomEvents | undefined,
 ): { fromToken: string; gapIndex?: number } | undefined {
   if (!room) {
     return undefined;
+  }
+  const midGapTarget = nextMidTimelineBackfillTarget(room);
+  if (midGapTarget) {
+    return midGapTarget;
   }
   const gaps = roomTimelineGaps(room);
   if (!room.reachedStart && room.backwardToken) {

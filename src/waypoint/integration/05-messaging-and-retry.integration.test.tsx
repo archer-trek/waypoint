@@ -6139,3 +6139,309 @@ test("Topic 不可用、M_UNKNOWN_TOKEN 停同步与目标消息撤回对「正�
   expect(screen.getByRole("status", { name: "正在回应" })).toBeInTheDocument();
   expect(gateRow.querySelector(".waypoint-topic-row-responding")).not.toBeNull();
 });
+
+test("他端已将已读位置推进到中间 limited 缺口之后时，后台不预拉且不误标未读；打开 Topic 自动多页补齐中间缺口并保持底部锚定 (#178)", async () => {
+  const user = userEvent.setup();
+  const homeserver = new FakeHomeserver();
+  let syncRound = 0;
+  const messagesRequests: string[] = [];
+
+  function makeMsgs(from: number, to: number, baseTs = 1000) {
+    const out = [];
+    for (let n = from; n <= to; n += 1) {
+      out.push({
+        type: "m.room.message",
+        event_id: `$m${n}`,
+        sender: n % 2 === 1 ? "@alice:example.com" : "@bot:example.com",
+        origin_server_ts: baseTs + n * 100,
+        content: { msgtype: "m.text", body: `消息-${n}` },
+      });
+    }
+    return out;
+  }
+
+  homeserver.handler = passwordLoginHandler(async (input) => {
+    if (input.url.includes("/sync")) {
+      syncRound += 1;
+      if (syncRound === 1) {
+        return {
+          type: "response",
+          status: 200,
+          body: {
+            next_batch: "batch-1",
+            account_data: validAgents,
+            rooms: {
+              join: {
+                "!cross-device-gap:example.com": {
+                  state: {
+                    events: [
+                      { type: "m.room.create", state_key: "", origin_server_ts: 1000, content: {} },
+                      { type: "im.waypoint.topic", state_key: "", content: { v: 1, agent_user_id: "@bot:example.com" } },
+                      { type: "m.room.name", state_key: "", content: { name: "跨端已读越过缺口" } },
+                    ],
+                  },
+                  account_data: {
+                    events: [{ type: "m.fully_read", content: { event_id: "$m10" } }],
+                  },
+                  timeline: {
+                    limited: true,
+                    prev_batch: "pb-room-start",
+                    events: makeMsgs(1, 10),
+                  },
+                },
+              },
+            },
+          },
+        };
+      }
+      if (syncRound === 2) {
+        return {
+          type: "response",
+          status: 200,
+          body: {
+            next_batch: "batch-2",
+            rooms: {
+              join: {
+                "!cross-device-gap:example.com": {
+                  account_data: {
+                    events: [{ type: "m.fully_read", content: { event_id: "$m70" } }],
+                  },
+                  ephemeral: {
+                    events: [
+                      {
+                        type: "m.receipt",
+                        content: {
+                          $m70: { "m.read.private": { "@alice:example.com": { ts: 9000 } } },
+                        },
+                      },
+                    ],
+                  },
+                  timeline: {
+                    limited: true,
+                    prev_batch: "pb-mid-1",
+                    events: makeMsgs(65, 70, 8000),
+                  },
+                },
+              },
+            },
+          },
+        };
+      }
+      return { type: "response", status: 200, body: { next_batch: `batch-${syncRound}` } };
+    }
+    if (input.method === "GET" && input.url.includes("/messages")) {
+      messagesRequests.push(input.url);
+      const u = new URL(input.url);
+      const from = u.searchParams.get("from");
+      if (from === "pb-mid-1") {
+        return {
+          type: "response",
+          status: 200,
+          body: {
+            start: "pb-mid-1",
+            end: "pb-mid-2",
+            chunk: makeMsgs(41, 64, 5000).reverse(),
+          },
+        };
+      }
+      if (from === "pb-mid-2") {
+        return {
+          type: "response",
+          status: 200,
+          body: {
+            start: "pb-mid-2",
+            end: "pb-mid-3",
+            chunk: makeMsgs(10, 40, 2000).reverse(),
+          },
+        };
+      }
+      throw new Error(`不应请求：${input.url}`);
+    }
+    if (input.method === "POST" && input.url.includes("/read_markers")) {
+      return { type: "response", status: 200, body: {} };
+    }
+    throw new Error(`${input.method} ${input.url}`);
+  });
+
+  await withMockedTimelineLayout(100, 300, async () => {
+    const { clock } = renderApp(homeserver);
+    await login(user);
+
+    const row = await screen.findByRole("button", { name: "跨端已读越过缺口" });
+    await advanceWhenTimerScheduled(clock, 1000);
+    await waitFor(() => expect(syncRound).toBe(2));
+
+    // 他端已读到 $m70：本机不应误标未读，且后台 /sync 不预拉 /messages
+    expect(row).not.toHaveAttribute("data-unread", "true");
+    expect(messagesRequests).toEqual([]);
+
+    // 打开 Topic：保持底部锚定并自动多页补齐 pb-mid-1 -> pb-mid-2，但不提前拉取 pb-room-start
+    await user.click(row);
+    const timeline = screen.getByRole("log", { name: "对话时间线" });
+    await waitFor(() => {
+      expect(messagesRequests).toEqual([
+        "https://matrix.example.com/_matrix/client/v3/rooms/!cross-device-gap%3Aexample.com/messages?dir=b&limit=50&from=pb-mid-1",
+        "https://matrix.example.com/_matrix/client/v3/rooms/!cross-device-gap%3Aexample.com/messages?dir=b&limit=50&from=pb-mid-2",
+      ]);
+    });
+    await waitFor(() => {
+      expect(timeline.querySelectorAll("[data-side]")).toHaveLength(70);
+    });
+    const bodies = Array.from(timeline.querySelectorAll(".waypoint-bubble")).map((el) => el.textContent);
+    expect(bodies).toEqual(Array.from({ length: 70 }, (_, idx) => `消息-${idx + 1}`));
+    expect(timeline.scrollTop).toBe(timeline.scrollHeight - timeline.clientHeight);
+    expect(row).not.toHaveAttribute("data-unread", "true");
+  });
+});
+
+test("已打开的 Topic 收到已读越过中间缺口的 limited 同步时自动补齐；补页失败停止循环并在重开时可继续补齐 (#178)", async () => {
+  const user = userEvent.setup();
+  const homeserver = new FakeHomeserver();
+  let syncRound = 0;
+  let allowBackfill = false;
+  const messagesRequests: string[] = [];
+
+  function makeMsgs(from: number, to: number, baseTs = 1000) {
+    const out = [];
+    for (let n = from; n <= to; n += 1) {
+      out.push({
+        type: "m.room.message",
+        event_id: `$o${n}`,
+        sender: n % 2 === 1 ? "@alice:example.com" : "@bot:example.com",
+        origin_server_ts: baseTs + n * 100,
+        content: { msgtype: "m.text", body: `打开消息-${n}` },
+      });
+    }
+    return out;
+  }
+
+  homeserver.handler = passwordLoginHandler(async (input) => {
+    if (input.url.includes("/sync")) {
+      syncRound += 1;
+      if (syncRound === 1) {
+        return {
+          type: "response",
+          status: 200,
+          body: {
+            next_batch: "batch-1",
+            account_data: validAgents,
+            rooms: {
+              join: {
+                "!open-mid-gap:example.com": {
+                  state: {
+                    events: [
+                      { type: "m.room.create", state_key: "", origin_server_ts: 1000, content: {} },
+                      { type: "im.waypoint.topic", state_key: "", content: { v: 1, agent_user_id: "@bot:example.com" } },
+                      { type: "m.room.name", state_key: "", content: { name: "打开态中间缺口" } },
+                    ],
+                  },
+                  account_data: {
+                    events: [{ type: "m.fully_read", content: { event_id: "$o5" } }],
+                  },
+                  timeline: {
+                    events: makeMsgs(1, 5),
+                  },
+                },
+                "!other:example.com": {
+                  state: {
+                    events: [
+                      { type: "m.room.create", state_key: "", origin_server_ts: 500, content: {} },
+                      { type: "im.waypoint.topic", state_key: "", content: { v: 1, agent_user_id: "@bot:example.com" } },
+                      { type: "m.room.name", state_key: "", content: { name: "对照话题" } },
+                    ],
+                  },
+                  timeline: { events: [] },
+                },
+              },
+            },
+          },
+        };
+      }
+      if (syncRound === 2) {
+        return {
+          type: "response",
+          status: 200,
+          body: {
+            next_batch: "batch-2",
+            rooms: {
+              join: {
+                "!open-mid-gap:example.com": {
+                  account_data: {
+                    events: [{ type: "m.fully_read", content: { event_id: "$o12" } }],
+                  },
+                  timeline: {
+                    limited: true,
+                    prev_batch: "pb-open-mid",
+                    events: makeMsgs(10, 12, 3000),
+                  },
+                },
+              },
+            },
+          },
+        };
+      }
+      return { type: "response", status: 200, body: { next_batch: `batch-${syncRound}` } };
+    }
+    if (input.method === "GET" && input.url.includes("/messages")) {
+      messagesRequests.push(input.url);
+      if (!allowBackfill) {
+        return {
+          type: "response",
+          status: 500,
+          body: { errcode: "M_UNKNOWN", error: "temporary error" },
+        };
+      }
+      return {
+        type: "response",
+        status: 200,
+        body: {
+          start: "pb-open-mid",
+          end: "pb-open-end",
+          chunk: makeMsgs(5, 9, 2000).reverse(),
+        },
+      };
+    }
+    if (input.method === "POST" && input.url.includes("/read_markers")) {
+      return { type: "response", status: 200, body: {} };
+    }
+    throw new Error(`${input.method} ${input.url}`);
+  });
+
+  await withMockedTimelineLayout(100, 300, async () => {
+    const { clock } = renderApp(homeserver);
+    await login(user);
+
+    const row = await screen.findByRole("button", { name: "打开态中间缺口" });
+    const otherRow = screen.getByRole("button", { name: "对照话题" });
+    await user.click(row);
+    const timeline = screen.getByRole("log", { name: "对话时间线" });
+    expect(timeline.querySelectorAll("[data-side]")).toHaveLength(5);
+
+    // Sync 2 在已打开状态下带来 limited 缺口且 m.fully_read 已越过缺口；补页失败后停止循环
+    await advanceWhenTimerScheduled(clock, 1000);
+    await waitFor(() => {
+      expect(messagesRequests).toHaveLength(1);
+    });
+    await act(async () => {
+      clock.advance(5000);
+    });
+    expect(messagesRequests).toHaveLength(1);
+
+    // 切换走再切回且服务端恢复后，自动补齐中间缺失消息 6..9 并保持底部锚定
+    allowBackfill = true;
+    await user.click(otherRow);
+    await user.click(row);
+    await waitFor(() => {
+      expect(messagesRequests).toHaveLength(2);
+    });
+    await waitFor(() => {
+      expect(screen.getByRole("log", { name: "对话时间线" }).querySelectorAll("[data-side]")).toHaveLength(12);
+    });
+    const bodies = Array.from(
+      screen.getByRole("log", { name: "对话时间线" }).querySelectorAll(".waypoint-bubble"),
+    ).map((el) => el.textContent);
+    expect(bodies).toEqual(Array.from({ length: 12 }, (_, idx) => `打开消息-${idx + 1}`));
+    const tlAfter = screen.getByRole("log", { name: "对话时间线" });
+    expect(tlAfter.scrollTop).toBe(tlAfter.scrollHeight - tlAfter.clientHeight);
+  });
+});

@@ -19,6 +19,7 @@ import {
   BACKFILL_PAGE_LIMIT,
   nextBackfillTargetForReadPosition,
   nextBackfillTargetForScrollUp,
+  nextMidTimelineBackfillTarget,
   timelineIndexOf,
   type MatrixClient,
 } from "./matrix-client";
@@ -342,6 +343,7 @@ export function TopicsWorkspace({
   const prevTimelineClientHeightRef = useRef<number | null>(null);
   const activeVisibleRoomRef = useRef<string | null>(null);
   const backfillInFlightRoomsRef = useRef(new Set<string>());
+  const readGapSettledTokenRef = useRef(new Map<string, string>());
   const openBackfillStoppedRoomsRef = useRef(new Set<string>());
   const viewportBackfillStoppedRoomsRef = useRef(new Set<string>());
   const viewportBackfillLastTokenRef = useRef<Map<string, string>>(new Map());
@@ -2201,6 +2203,7 @@ export function TopicsWorkspace({
   }
 
   const activeTopicNeedsReadGapBackfill = Boolean(activeTopic?.needsReadGapBackfill);
+  const activeTopicHasMidTimelineGap = Boolean(activeTopic?.hasMidTimelineGap);
 
   useEffect(() => {
     if (userScrolledRoomRef.current !== visibleComposerRoomId) {
@@ -2211,31 +2214,61 @@ export function TopicsWorkspace({
         openBackfillStoppedRoomsRef.current.delete(roomId);
       }
     }
-    if (!visibleComposerRoomId || !activeTopicNeedsReadGapBackfill) {
+    for (const roomId of Array.from(readGapSettledTokenRef.current.keys())) {
+      if (roomId !== visibleComposerRoomId) {
+        readGapSettledTokenRef.current.delete(roomId);
+      }
+    }
+    if (!visibleComposerRoomId || (!activeTopicNeedsReadGapBackfill && !activeTopicHasMidTimelineGap)) {
       return;
     }
-    const hasLocalReadGap = client.needsLocalChunksForReadPosition(visibleComposerRoomId);
+    const currentVisibleRoom = client.rooms()[visibleComposerRoomId];
+    const currentMidTarget = nextMidTimelineBackfillTarget(currentVisibleRoom);
+    const settledMidToken = readGapSettledTokenRef.current.get(visibleComposerRoomId);
+    if (
+      settledMidToken !== undefined &&
+      (!currentMidTarget || currentMidTarget.fromToken !== settledMidToken)
+    ) {
+      readGapSettledTokenRef.current.delete(visibleComposerRoomId);
+    }
+    const midGapSuppressedByReadSettle =
+      !activeTopicNeedsReadGapBackfill &&
+      settledMidToken !== undefined &&
+      currentMidTarget?.fromToken === settledMidToken;
+    const hasLocalReadGap =
+      activeTopicNeedsReadGapBackfill &&
+      client.needsLocalChunksForReadPosition(visibleComposerRoomId);
     const hasServerReadGap =
+      activeTopicNeedsReadGapBackfill &&
       !pausedRef.current &&
       !reauthRequiredRef.current &&
       client.hasToken &&
-      Boolean(nextBackfillTargetForReadPosition(client.rooms()[visibleComposerRoomId]));
+      Boolean(nextBackfillTargetForReadPosition(currentVisibleRoom));
+    const hasServerMidGap =
+      !midGapSuppressedByReadSettle &&
+      !pausedRef.current &&
+      !reauthRequiredRef.current &&
+      client.hasToken &&
+      Boolean(currentMidTarget);
     if (
       exiting ||
       backfillInFlightRoomsRef.current.has(visibleComposerRoomId) ||
       openBackfillStoppedRoomsRef.current.has(visibleComposerRoomId) ||
-      (!hasLocalReadGap && !hasServerReadGap)
+      (!hasLocalReadGap && !hasServerReadGap && !hasServerMidGap)
     ) {
       return;
     }
     const roomId = visibleComposerRoomId;
     const myEpoch = syncEpochRef.current;
-    awaitingReadPosLandingRoomRef.current = roomId;
+    const startedForReadGap = activeTopicNeedsReadGapBackfill;
+    if (startedForReadGap) {
+      awaitingReadPosLandingRoomRef.current = roomId;
+    }
     backfillInFlightRoomsRef.current.add(roomId);
     let cancelled = false;
     void (async () => {
       try {
-        if (client.needsLocalChunksForReadPosition(roomId)) {
+        if (startedForReadGap && client.needsLocalChunksForReadPosition(roomId)) {
           const el = timelineRef.current;
           const shouldPreserve =
             el !== null &&
@@ -2260,11 +2293,13 @@ export function TopicsWorkspace({
             afterLocalRoom &&
             (afterLocalRoom.readPositionEventId === undefined ||
               timelineIndexOf(afterLocalRoom.timelineEvents, afterLocalRoom.readPositionEventId) !== -1) &&
-            !hasLimitedGapAfterReadPosition(afterLocalRoom)
+            !hasLimitedGapAfterReadPosition(afterLocalRoom) &&
+            !nextMidTimelineBackfillTarget(afterLocalRoom)
           ) {
             return;
           }
         }
+        const seenFromTokens = new Set<string>();
         while (
           !cancelled &&
           mountedRef.current &&
@@ -2276,10 +2311,16 @@ export function TopicsWorkspace({
           activeVisibleRoomRef.current === roomId
         ) {
           const currentRoom = client.rooms()[roomId];
-          const target = nextBackfillTargetForReadPosition(currentRoom);
+          const readTarget = nextBackfillTargetForReadPosition(currentRoom);
+          const target = readTarget ?? nextMidTimelineBackfillTarget(currentRoom);
           if (!target) {
             break;
           }
+          if (seenFromTokens.has(target.fromToken)) {
+            openBackfillStoppedRoomsRef.current.add(roomId);
+            break;
+          }
+          seenFromTokens.add(target.fromToken);
           const leaveGen = client.currentLeaveGeneration;
           let result: TransportResult;
           try {
@@ -2315,7 +2356,8 @@ export function TopicsWorkspace({
           const shouldPreserve =
             el !== null &&
             activeVisibleRoomRef.current === roomId &&
-            userScrolledRoomRef.current === roomId;
+            (userScrolledRoomRef.current === roomId ||
+              (awaitingReadPosLandingRoomRef.current !== roomId && !isAtBottomRef.current));
           const prevScrollHeight = el?.scrollHeight ?? 0;
           const prevScrollTop = el?.scrollTop ?? 0;
           const outcome = await client.applyBackfillPage(roomId, {
@@ -2335,11 +2377,27 @@ export function TopicsWorkspace({
             };
           }
           setRevision((value) => value + 1);
-          if (outcome.hasReadPosition && !hasLimitedGapAfterReadPosition(client.rooms()[roomId])) {
+          const updatedRoom = client.rooms()[roomId];
+          if (
+            readTarget &&
+            outcome.hasReadPosition &&
+            !hasLimitedGapAfterReadPosition(updatedRoom)
+          ) {
+            const remainingMid = nextMidTimelineBackfillTarget(updatedRoom);
+            if (remainingMid) {
+              readGapSettledTokenRef.current.set(roomId, remainingMid.fromToken);
+            }
             break;
           }
-          if (!nextBackfillTargetForReadPosition(client.rooms()[roomId])) {
+          if (
+            readTarget &&
+            !nextBackfillTargetForReadPosition(updatedRoom) &&
+            !nextMidTimelineBackfillTarget(updatedRoom)
+          ) {
             openBackfillStoppedRoomsRef.current.add(roomId);
+            break;
+          }
+          if (!nextBackfillTargetForReadPosition(updatedRoom) && !nextMidTimelineBackfillTarget(updatedRoom)) {
             break;
           }
         }
@@ -2347,7 +2405,15 @@ export function TopicsWorkspace({
         backfillInFlightRoomsRef.current.delete(roomId);
         if (mountedRef.current && activeVisibleRoomRef.current === roomId) {
           setRevision((value) => value + 1);
-          if (cancelled) {
+          const latestRoom = client.rooms()[roomId];
+          const midTargetAfter = nextMidTimelineBackfillTarget(latestRoom);
+          const settledAfter = readGapSettledTokenRef.current.get(roomId);
+          const shouldCheckViewport =
+            !openBackfillStoppedRoomsRef.current.has(roomId) &&
+            !(midTargetAfter && settledAfter === midTargetAfter.fromToken) &&
+            (client.hasOlderLocalChunks(roomId) ||
+              Boolean(nextBackfillTargetForScrollUp(latestRoom)));
+          if (cancelled || shouldCheckViewport) {
             setBackfillTick((value) => value + 1);
           }
         }
@@ -2356,7 +2422,15 @@ export function TopicsWorkspace({
     return () => {
       cancelled = true;
     };
-  }, [visibleComposerRoomId, activeTopicNeedsReadGapBackfill, backfillTick, client, exiting, reauthRequired]);
+  }, [
+    visibleComposerRoomId,
+    activeTopicNeedsReadGapBackfill,
+    activeTopicHasMidTimelineGap,
+    backfillTick,
+    client,
+    exiting,
+    reauthRequired,
+  ]);
 
   useEffect(() => {
     for (const roomId of Array.from(viewportBackfillStoppedRoomsRef.current)) {
@@ -2376,10 +2450,14 @@ export function TopicsWorkspace({
     ) {
       return;
     }
+    const midTargetForViewport = nextMidTimelineBackfillTarget(client.rooms()[visibleComposerRoomId]);
     if (
-      activeTopicNeedsReadGapBackfill &&
-      (client.needsLocalChunksForReadPosition(visibleComposerRoomId) ||
-        nextBackfillTargetForReadPosition(client.rooms()[visibleComposerRoomId]))
+      (activeTopicNeedsReadGapBackfill &&
+        (client.needsLocalChunksForReadPosition(visibleComposerRoomId) ||
+          nextBackfillTargetForReadPosition(client.rooms()[visibleComposerRoomId]))) ||
+      (activeTopicHasMidTimelineGap &&
+        midTargetForViewport &&
+        readGapSettledTokenRef.current.get(visibleComposerRoomId) !== midTargetForViewport.fromToken)
     ) {
       return;
     }
@@ -2510,6 +2588,7 @@ export function TopicsWorkspace({
   }, [
     visibleComposerRoomId,
     activeTopicNeedsReadGapBackfill,
+    activeTopicHasMidTimelineGap,
     timelineContentKey,
     backfillTick,
     client,
