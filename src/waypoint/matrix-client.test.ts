@@ -1,7 +1,13 @@
 import { IDBFactory } from "fake-indexeddb";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import type { HomeserverTransport } from "../adapters/types";
-import { MatrixClient, localPlaceholderOf } from "./matrix-client";
+import {
+  MatrixClient,
+  hasMidTimelineGap,
+  localPlaceholderOf,
+  nextBackfillTargetForScrollUp,
+  nextMidTimelineBackfillTarget,
+} from "./matrix-client";
 import { deriveTopics } from "./topics";
 import {
   BLOBS_STORE,
@@ -1213,5 +1219,52 @@ describe("MatrixClient message redaction and room favorites persistence", () => 
     const restored = new MatrixClient(noopTransport());
     await restored.restore();
     expect(restored.rooms()["!r1:example.com"]!.favorites?.map((f) => f.eventId)).toEqual(["$m1"]);
+  });
+
+  test("hasMidTimelineGap, nextMidTimelineBackfillTarget, and nextBackfillTargetForScrollUp distinguish leading backwardToken from mid-timeline gaps (#178)", async () => {
+    const leadingOnly = {
+      stateEvents: [],
+      backwardToken: "pb-start",
+      timelineGaps: [{ limited: true as const, prevBatch: "pb-start", gapBeforeEventId: "$m10" }],
+      timelineEvents: [
+        { type: "m.room.message", event_id: "$m10", sender: "@alice:example.com", origin_server_ts: 1000, content: { msgtype: "m.text", body: "10" } },
+        { type: "m.room.message", event_id: "$m11", sender: "@bot:example.com", origin_server_ts: 1100, content: { msgtype: "m.text", body: "11" } },
+      ],
+    };
+    expect(hasMidTimelineGap(leadingOnly)).toBe(false);
+    expect(nextMidTimelineBackfillTarget(leadingOnly)).toBeUndefined();
+    expect(nextBackfillTargetForScrollUp(leadingOnly)).toEqual({ fromToken: "pb-start", gapIndex: 0 });
+
+    const withMidGapAndStart = {
+      stateEvents: [],
+      backwardToken: "pb-start",
+      timelineGaps: [
+        { limited: true as const, prevBatch: "pb-start", gapBeforeEventId: "$m10" },
+        { limited: true as const, prevBatch: "pb-mid", gapBeforeEventId: "$m20" },
+      ],
+      timelineEvents: [
+        { type: "m.room.message", event_id: "$m10", sender: "@alice:example.com", origin_server_ts: 1000, content: { msgtype: "m.text", body: "10" } },
+        { type: "m.room.message", event_id: "$m20", sender: "@bot:example.com", origin_server_ts: 2000, content: { msgtype: "m.text", body: "20" } },
+      ],
+    };
+    expect(hasMidTimelineGap(withMidGapAndStart)).toBe(true);
+    expect(nextMidTimelineBackfillTarget(withMidGapAndStart)).toEqual({ fromToken: "pb-mid", gapIndex: 1 });
+    expect(nextBackfillTargetForScrollUp(withMidGapAndStart)).toEqual({ fromToken: "pb-mid", gapIndex: 1 });
+
+    const coldChunkMidGap = {
+      stateEvents: [],
+      hasOlderLocalChunks: true,
+      backwardToken: "pb-start",
+      timelineGaps: [
+        { limited: true as const, prevBatch: "pb-start", gapBeforeEventId: "$m1" },
+        { limited: true as const, prevBatch: "pb-cold-mid", gapBeforeEventId: "$m40" },
+      ],
+      timelineEvents: [
+        { type: "m.room.message", event_id: "$m80", sender: "@bot:example.com", origin_server_ts: 8000, content: { msgtype: "m.text", body: "80" } },
+      ],
+    };
+    expect(hasMidTimelineGap(coldChunkMidGap)).toBe(true);
+    expect(nextMidTimelineBackfillTarget(coldChunkMidGap)).toEqual({ fromToken: "pb-cold-mid", gapIndex: 1 });
+    expect(nextBackfillTargetForScrollUp(coldChunkMidGap)).toEqual({ fromToken: "pb-cold-mid", gapIndex: 1 });
   });
 });

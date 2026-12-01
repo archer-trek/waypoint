@@ -1,5 +1,5 @@
 import type { TransportResult } from "../adapters/types";
-import { localPlaceholderOf, parseMxcUri, roomTimelineGaps, type MatrixClient } from "./matrix-client";
+import { hasMidTimelineGap, localPlaceholderOf, parseMxcUri, roomTimelineGaps, type MatrixClient } from "./matrix-client";
 import {
   disconnectedMessage,
   formatMatrixActionFailure,
@@ -39,6 +39,7 @@ export type TopicSummary = {
   firstUnreadEventId?: string;
   readPositionUnknown: boolean;
   needsReadGapBackfill?: boolean;
+  hasMidTimelineGap?: boolean;
   responding: boolean;
   respondingExpiresAtMs?: number;
   sendStatus?: "unconfirmed" | "failed";
@@ -676,6 +677,7 @@ export function deriveTopics(
         unreadState.readPositionUnknown ||
         hasLimitedGapAfterReadPosition(room) ||
         (room.readPositionEventId === undefined && Boolean(room.hasOlderLocalChunks)),
+      hasMidTimelineGap: hasMidTimelineGap(room),
       responding: respondingState.responding,
       ...(respondingState.expiresAtMs !== undefined
         ? { respondingExpiresAtMs: respondingState.expiresAtMs }
